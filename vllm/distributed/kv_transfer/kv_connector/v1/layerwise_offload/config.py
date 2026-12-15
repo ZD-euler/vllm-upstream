@@ -255,6 +255,18 @@ class LayerwiseOffloadConfig:
     sync_d2h_on_step_end: bool = False
     kv_sharing_map: dict[str, str] = field(default_factory=dict)
 
+    enable_sparse_load: bool = False
+    sparse_min_history_tokens: int = 256
+    sparse_min_total_tokens: int = 0
+    sparse_lookahead_delta: int | None = None
+    sparse_init_blocks: int | None = None
+    sparse_local_blocks: int | None = None
+    sparse_block_size: int | None = None
+    sparse_index_semantics: str | None = None
+    sparse_producer_map: dict[str, str] = field(default_factory=dict)
+    sparse_auto_full_when_topk_covers_history: bool = True
+    collect_sparse_popcount_stats: bool = False
+
     def __post_init__(self) -> None:
         if self.ddr_capacity_bytes <= 0:
             raise ValueError("ddr_capacity_bytes must be > 0")
@@ -269,6 +281,25 @@ class LayerwiseOffloadConfig:
             raise ValueError("prefetch_window_layers must be >= 1")
         if any(idx < 0 for idx in self.independent_layers):
             raise ValueError("independent_layers must be non-negative")
+        if self.sparse_min_history_tokens < 0 or self.sparse_min_total_tokens < 0:
+            raise ValueError("sparse_min_*_tokens must be >= 0")
+        for k, v, lo in (
+            ("sparse_lookahead_delta", self.sparse_lookahead_delta, 0),
+            ("sparse_init_blocks", self.sparse_init_blocks, 0),
+            ("sparse_local_blocks", self.sparse_local_blocks, 0),
+            ("sparse_block_size", self.sparse_block_size, 1),
+        ):
+            if v is not None and v < lo:
+                raise ValueError(f"{k} must be >= {lo}, got {v}")
+        if self.sparse_index_semantics not in (
+            None,
+            "token_row",
+            "compressed_state_row",
+            "block_kv_head",
+        ):
+            raise ValueError(
+                f"Unsupported sparse_index_semantics={self.sparse_index_semantics!r}"
+            )
         if self.any_layerwise_reuse and not self.reload_chunk_history:
             raise ValueError("Layerwise room reuse requires reload_chunk_history=True.")
         if self.reload_chunk_history and not self.strict_admission_backpressure:
@@ -304,6 +335,7 @@ class LayerwiseOffloadConfig:
         enable_reuse = bool(extra.get("enable_layerwise_reuse", False))
         enable_idx = bool(extra.get("enable_indexer_layerwise_reuse", False))
         enable_swa = bool(extra.get("enable_swa_layerwise_reuse", False))
+        enable_sparse = bool(extra.get("enable_sparse_load", False))
         any_reuse = enable_reuse or enable_idx or enable_swa
 
         ddr_bytes = _parse_int(
@@ -322,6 +354,12 @@ class LayerwiseOffloadConfig:
         raw_sharing = extra.get("kv_sharing_map") or {}
         if not isinstance(raw_sharing, Mapping):
             raise ValueError("kv_sharing_map must be a dict")
+        raw_sem = extra.get("sparse_index_semantics")
+        if raw_sem is not None and not isinstance(raw_sem, str):
+            raise ValueError("sparse_index_semantics must be a string or None")
+        raw_prod_map = extra.get("sparse_producer_map") or {}
+        if not isinstance(raw_prod_map, Mapping):
+            raise ValueError("sparse_producer_map must be a dict")
 
         from vllm.v1.simple_kv_offload.host_buffer import parse_hugepage_size
 
@@ -340,8 +378,28 @@ class LayerwiseOffloadConfig:
             prefetch_window_layers=_parse_int(extra, "prefetch_window_layers", 2, 1),
             reload_chunk_history=reload_hist,
             strict_admission_backpressure=bool(
-                extra.get("strict_admission_backpressure", any_reuse or reload_hist)
+                extra.get(
+                    "strict_admission_backpressure",
+                    any_reuse or reload_hist or enable_sparse,
+                )
             ),
             sync_d2h_on_step_end=bool(extra.get("sync_d2h_on_step_end", False)),
             kv_sharing_map={str(k): str(v) for k, v in raw_sharing.items()},
+            enable_sparse_load=enable_sparse,
+            sparse_min_history_tokens=_parse_int(
+                extra, "sparse_min_history_tokens", 256, 0
+            ),
+            sparse_min_total_tokens=_parse_int(extra, "sparse_min_total_tokens", 0, 0),
+            sparse_lookahead_delta=_parse_opt_int(extra, "sparse_lookahead_delta", 0),
+            sparse_init_blocks=_parse_opt_int(extra, "sparse_init_blocks", 0),
+            sparse_local_blocks=_parse_opt_int(extra, "sparse_local_blocks", 0),
+            sparse_block_size=_parse_opt_int(extra, "sparse_block_size", 1),
+            sparse_index_semantics=raw_sem,
+            sparse_producer_map={str(k): str(v) for k, v in raw_prod_map.items()},
+            sparse_auto_full_when_topk_covers_history=bool(
+                extra.get("sparse_auto_full_when_topk_covers_history", True)
+            ),
+            collect_sparse_popcount_stats=bool(
+                extra.get("collect_sparse_popcount_stats", False)
+            ),
         )
