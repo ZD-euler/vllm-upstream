@@ -78,6 +78,7 @@ class LayerLayoutSpec:
     unpadded_page_bytes: int
     page_size_bytes: int
     dtype: torch.dtype
+    kv_head_major_slots: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +139,7 @@ def _build_layer_layout_spec(
         unpadded_page_bytes=unpadded,
         page_size_bytes=page_bytes,
         dtype=spec.dtype,
+        kv_head_major_slots=bool(getattr(spec, "kv_head_major_slots", False)),
     )
 
 
@@ -260,6 +262,7 @@ class DDRLayerBuffer:
     page_view_2d: torch.Tensor
     view_4d: torch.Tensor
     is_host_pinned: bool = field(default=False, kw_only=True)
+    pinned_host_ptrs: tuple[int, ...] = field(default=(), kw_only=True)
 
 
 class DDRArena:
@@ -308,6 +311,7 @@ class DDRArena:
             self._pinned_ranges = registered
             self.is_host_pinned = bool(registered)
 
+        pinned_ptrs = tuple(int(sub.data_ptr()) for sub in self._pinned_ranges)
         self._backing_u8: torch.Tensor | None = buf_i8.view(torch.uint8)
 
         for grp in plan.groups:
@@ -341,6 +345,7 @@ class DDRArena:
                         page_view_2d=page_2d,
                         view_4d=view_4d,
                         is_host_pinned=self.is_host_pinned,
+                        pinned_host_ptrs=pinned_ptrs,
                     )
                 cur_off += lspec.page_size_bytes
 

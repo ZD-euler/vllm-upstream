@@ -4,10 +4,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import regex as re
+import torch
 
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, get_layers_from_vllm_config
@@ -213,3 +214,57 @@ def certify_dense_layerwise_execution(
     ]
     if failures:
         raise ValueError("Uncertified model layers: " + "; ".join(failures[:6]))
+
+
+def is_layer_sparse_partial_certified(layer_name: str, mod: Any) -> tuple[bool, str]:
+    """Check whether `mod` only dereferences Top-K selected rows during `SPARSE_MQA`."""
+    mod_cls = type(mod)
+    if bool(mod_cls.__dict__.get("_layerwise_sparse_partial_certified_cls_", False)):
+        return True, "explicit_sparse_certified_layer"
+    impl = getattr(mod, "impl", None)
+    if impl is None:
+        return False, f"{layer_name} ({mod_cls.__qualname__}) has impl=None"
+    impl_cls = type(impl)
+    if bool(impl_cls.__dict__.get("_layerwise_sparse_partial_certified_cls_", False)):
+        return True, "explicit_sparse_certified_impl"
+    if (
+        impl_cls.__name__ == "FlashMLASparseImpl"
+        and impl_cls.__module__ == "vllm.v1.attention.backends.mla.flashmla_sparse"
+    ):
+        kv_dtype = getattr(impl, "kv_cache_dtype", "auto")
+        if kv_dtype in ("auto", "bfloat16", "float16", torch.bfloat16, torch.float16):
+            return True, "flashmla_sparse_bf16"
+        if bool(getattr(impl, "fp8_use_mixed_batch", False)):
+            return True, "flashmla_sparse_fp8_mixed_batch"
+        return (
+            False,
+            f"{layer_name} FlashMLASparseImpl ({kv_dtype!r}) gathers whole blocks",
+        )
+    return False, f"{layer_name} impl {impl_cls.__qualname__} is not sparse-certified"
+
+
+def certify_sparse_partial_residency(
+    vllm_config: VllmConfig,
+    consumer_layers: Sequence[str],
+    attn_layers: Mapping[str, Any] | None = None,
+) -> None:
+    """Fail-fast startup check for sparse Top-K partial residency consumers."""
+    if not consumer_layers:
+        return
+    if attn_layers is None:
+        attn_layers = get_layers_from_vllm_config(
+            vllm_config, cast(type[Any], AttentionLayerBase)
+        )
+    if not attn_layers:
+        return
+    failures: list[str] = []
+    for lname in consumer_layers:
+        mod = attn_layers.get(lname)
+        if mod is None:
+            failures.append(f"{lname} is absent from live attention layers")
+        elif not (res := is_layer_sparse_partial_certified(lname, mod))[0]:
+            failures.append(res[1])
+    if failures:
+        raise ValueError(
+            "Uncertified sparse partial-residency consumers: " + "; ".join(failures[:6])
+        )
