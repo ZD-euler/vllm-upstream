@@ -181,11 +181,17 @@ def compute_ddr_sizing(
     if cfg.num_ddr_blocks is not None:
         num_ddr_blocks = int(cfg.num_ddr_blocks)
     else:
-        raw_blocks = int(cfg.ddr_capacity_bytes) // max(1, max_stage_stride)
+        null_bytes = (
+            max_stage_stride
+            if getattr(cfg, "has_nixl_dram_export_sibling", False)
+            else 0
+        )
+        usable_bytes = max(0, int(cfg.ddr_capacity_bytes) - null_bytes)
+        raw_blocks = usable_bytes // max(1, max_stage_stride)
         if offload_global and raw_blocks < 1:
             raise ValueError(
-                f"ddr_capacity_bytes={cfg.ddr_capacity_bytes} < 1 DDR block row "
-                f"({max_stage_stride} bytes)."
+                f"ddr_capacity_bytes={cfg.ddr_capacity_bytes} < 1 usable DDR block row "
+                f"({max_stage_stride} bytes + {null_bytes} reserved null-row bytes)."
             )
         num_ddr_blocks = max(1, raw_blocks)
 
@@ -261,8 +267,13 @@ class DDRLayerBuffer:
     spec: LayerLayoutSpec
     page_view_2d: torch.Tensor
     view_4d: torch.Tensor
+    export_view: torch.Tensor = field(default=None)  # type: ignore[assignment]
     is_host_pinned: bool = field(default=False, kw_only=True)
     pinned_host_ptrs: tuple[int, ...] = field(default=(), kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.export_view is None:
+            self.export_view = self.page_view_2d
 
 
 class DDRArena:
@@ -273,12 +284,23 @@ class DDRArena:
         plan: DDRSizingPlan,
         cfg: LayerwiseOffloadConfig,
         gpu_caches: Mapping[str, torch.Tensor],
+        *,
+        reserve_export_null_row: bool = False,
+        token_major: bool = False,
     ) -> None:
         self.plan = plan
         self.cfg = cfg
         self.num_ddr_blocks = plan.num_ddr_blocks
         self.row_stride = plan.row_stride_bytes
-        self.total_bytes = self.num_ddr_blocks * self.row_stride
+        self._reserve_export_null_row = bool(
+            reserve_export_null_row
+            or getattr(cfg, "has_nixl_dram_export_sibling", False)
+        )
+        self.num_export_blocks = self.num_ddr_blocks + (
+            1 if self._reserve_export_null_row else 0
+        )
+        self._data_row_offset = self.row_stride if self._reserve_export_null_row else 0
+        self.total_bytes = self.num_export_blocks * self.row_stride
 
         self._pinned_ranges: list[torch.Tensor] = []
         self.is_host_pinned: bool = False
@@ -297,7 +319,7 @@ class DDRArena:
             try:
                 for start, end in host_registration_ranges(
                     [self.total_bytes],
-                    self.num_ddr_blocks,
+                    self.num_export_blocks,
                     buf_i8.nbytes,
                     page_size=cfg.cpu_hugepage_size or mmap.PAGESIZE,
                 ):
@@ -313,6 +335,8 @@ class DDRArena:
 
         pinned_ptrs = tuple(int(sub.data_ptr()) for sub in self._pinned_ranges)
         self._backing_u8: torch.Tensor | None = buf_i8.view(torch.uint8)
+        if self._reserve_export_null_row and self.row_stride > 0:
+            self._backing_u8[: self.row_stride].zero_()
 
         for grp in plan.groups:
             cur_off = 0
@@ -322,7 +346,7 @@ class DDRArena:
                         self._backing_u8,
                         size=(self.num_ddr_blocks, lspec.page_size_bytes),
                         stride=(self.row_stride, 1),
-                        storage_offset=cur_off,
+                        storage_offset=self._data_row_offset + cur_off,
                     )
                     view_4d = torch.as_strided(
                         self._backing_u8,
@@ -338,12 +362,22 @@ class DDRArena:
                             lspec.state_bytes,
                             1,
                         ),
-                        storage_offset=cur_off,
+                        storage_offset=self._data_row_offset + cur_off,
+                    )
+                    export_view = _build_matching_export_view(
+                        self._backing_u8,
+                        cur_off,
+                        self.num_export_blocks,
+                        self.row_stride,
+                        lspec,
+                        gpu_caches[lname],
+                        token_major=token_major,
                     )
                     self.layers[lname] = DDRLayerBuffer(
                         spec=lspec,
                         page_view_2d=page_2d,
                         view_4d=view_4d,
+                        export_view=export_view,
                         is_host_pinned=self.is_host_pinned,
                         pinned_host_ptrs=pinned_ptrs,
                     )
@@ -360,3 +394,68 @@ class DDRArena:
             except RuntimeError as exc:
                 logger.warning("Failed to unpin DDR host buffer range: %s", exc)
         self._pinned_ranges.clear()
+
+
+def _build_matching_export_view(
+    backing_u8: torch.Tensor,
+    byte_offset: int,
+    num_export_blocks: int,
+    row_stride_bytes: int,
+    spec: LayerLayoutSpec,
+    gpu_tensor: torch.Tensor,
+    *,
+    token_major: bool = False,
+) -> torch.Tensor:
+    """Build a zero-copy CPU DRAM view matching `gpu_tensor` for NIXL registration."""
+    elem_size = gpu_tensor.element_size()
+    if byte_offset % elem_size == 0 and row_stride_bytes % elem_size == 0:
+        typed_raw = torch.empty(0, dtype=gpu_tensor.dtype, device="cpu").set_(
+            backing_u8.untyped_storage()
+        )
+        if gpu_tensor.ndim in (2, 3, 4):
+            norm_t = gpu_tensor
+            if (
+                norm_t.ndim == 4
+                and norm_t.shape[2] == spec.num_heads
+                and 0 < norm_t.shape[1] <= spec.num_states
+                and spec.num_states % norm_t.shape[1] == 0
+                and (
+                    norm_t.shape[1] != spec.num_heads
+                    or (token_major and norm_t.stride(1) >= norm_t.stride(2))
+                )
+            ):
+                norm_t = norm_t.transpose(1, 2)
+            sub_shape = norm_t.shape[1:]
+            sub_strides = norm_t.stride()[1:]
+            max_span = (
+                sum(
+                    (dim - 1) * st for dim, st in zip(sub_shape, sub_strides) if dim > 0
+                )
+                + 1
+            )
+            if max_span * elem_size <= spec.page_size_bytes:
+                return torch.as_strided(
+                    typed_raw,
+                    size=(num_export_blocks, *sub_shape),
+                    stride=(row_stride_bytes // elem_size, *sub_strides),
+                    storage_offset=byte_offset // elem_size,
+                )
+        elif gpu_tensor.ndim == 5 and spec.state_bytes % elem_size == 0:
+            c_elem = spec.state_bytes // elem_size
+            return torch.as_strided(
+                typed_raw,
+                size=(num_export_blocks, spec.num_heads, spec.num_states, c_elem),
+                stride=(
+                    row_stride_bytes // elem_size,
+                    spec.num_states * c_elem,
+                    c_elem,
+                    1,
+                ),
+                storage_offset=byte_offset // elem_size,
+            )
+    return torch.as_strided(
+        backing_u8,
+        size=(num_export_blocks, spec.page_size_bytes),
+        stride=(row_stride_bytes, 1),
+        storage_offset=byte_offset,
+    )
